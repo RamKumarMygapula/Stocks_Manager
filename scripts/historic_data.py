@@ -1,3 +1,4 @@
+import os
 import time
 import requests
 import pandas as pd
@@ -7,7 +8,9 @@ from tqdm import tqdm
 # CONFIGURATION
 # ======================================================
 
-API_KEY = "1atSrxEgKWLwF5nL8WQCl8AIGHMpqRQw"   # <-- Replace with your FMP API key
+API_KEY = os.getenv("FMP_API_KEY")
+if not API_KEY:
+    raise RuntimeError("FMP_API_KEY environment variable is not set.")
 
 BASE_URL = "https://financialmodelingprep.com/api/v3"
 
@@ -44,7 +47,6 @@ for symbol in tqdm(stocks["Symbol"]):
             f"{BASE_URL}/income-statement/{ticker}"
             f"?period=quarter&limit=20&apikey={API_KEY}"
         )
-        print(f"URL: {income_url}")
         income = requests.get(income_url).json()
         print(f"Income statement: {len(income)} {income[0]['symbol']} rows")
         # -------------------------------
@@ -55,7 +57,6 @@ for symbol in tqdm(stocks["Symbol"]):
             f"{BASE_URL}/balance-sheet-statement/{ticker}"
             f"?period=quarter&limit=20&apikey={API_KEY}"
         )
-        print(f"URL: {balance_url}")
         balance = requests.get(balance_url).json()
 
         if not income or not balance:

@@ -1,4 +1,5 @@
 import json
+import os
 import requests
 
 
@@ -41,8 +42,9 @@ def save_to_json(data, filename="stock_data.json"):
 
 # ==================== TESTING THE API ====================
 if __name__ == "__main__":
-    # Insert your REGENERATED API key here
-    API_KEY = "sk-live-EhZG851l8KcKdJygw6NyM7dkjC1VFt09S4M8lakD"
+    API_KEY = os.getenv("INDIAN_API_KEY")
+    if not API_KEY:
+        raise RuntimeError("INDIAN_API_KEY environment variable is not set.")
 
     STOCK_NAME = "Tata Steel"
 

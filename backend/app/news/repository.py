@@ -1,128 +1,176 @@
 """
 repository.py
 
-Handles persistence of news articles.
+Persistence layer for news articles backed by Neon PostgreSQL (SQLModel).
 
-For now news is stored in JSON.
-Later this can be replaced with PostgreSQL / Supabase
-without changing the NewsService significantly.
+- Excludes the `embedding` JSONB column when serving GET /news.
+- Fetches recent bucket embeddings only during POST /news/refresh.
+- Auto-prunes articles older than NEWS_RETENTION_DAYS (default 14 days).
 """
 
-import json
-from pathlib import Path
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional, Tuple
 
+from sqlalchemy import delete
+from sqlmodel import Session, select
+
+from app.config import settings
+from app.db import engine
+from app.models import NewsArticleDB
 from app.news.schemas import NewsArticle
 
+logger = logging.getLogger(__name__)
 
-DATA_FILE = (
-    Path(__file__).resolve().parent.parent
-    / "data"
-    / "news.json"
-)
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 class NewsRepository:
-
-    @staticmethod
-    def _ensure_file():
-        DATA_FILE.parent.mkdir(
-            parents=True,
-            exist_ok=True
+    @classmethod
+    def get_all(cls) -> List[NewsArticle]:
+        """Return stored news ordered newest first (without loading embeddings)."""
+        stmt = (
+            select(
+                NewsArticleDB.article_id,
+                NewsArticleDB.category,
+                NewsArticleDB.symbol,
+                NewsArticleDB.sector,
+                NewsArticleDB.query,
+                NewsArticleDB.title,
+                NewsArticleDB.sentiment,
+                NewsArticleDB.sentiment_score,
+                NewsArticleDB.source,
+                NewsArticleDB.published_at,
+                NewsArticleDB.google_news_url,
+                NewsArticleDB.fetched_at,
+            )
+            .order_by(
+                NewsArticleDB.published_at.desc().nullslast(),
+                NewsArticleDB.fetched_at.desc(),
+            )
         )
 
-        if not DATA_FILE.exists():
-            DATA_FILE.write_text(
-                "[]",
-                encoding="utf-8"
+        with Session(engine) as session:
+            rows = session.exec(stmt).all()
+
+        return [
+            NewsArticle(
+                article_id=row.article_id,
+                category=row.category,
+                symbol=row.symbol,
+                sector=row.sector,
+                query=row.query,
+                title=row.title,
+                sentiment=row.sentiment,
+                sentiment_score=row.sentiment_score,
+                source=row.source,
+                published_at=_ensure_utc(row.published_at),
+                google_news_url=row.google_news_url,
+                fetched_at=_ensure_utc(row.fetched_at) or _utc_now(),
             )
-
-    # ======================================================
-    # Read
-    # ======================================================
-
-    @classmethod
-    def get_all(cls) -> list[NewsArticle]:
-
-        cls._ensure_file()
-
-        try:
-
-            with open(
-                DATA_FILE,
-                "r",
-                encoding="utf-8"
-            ) as file:
-
-                data = json.load(file)
-
-            if not isinstance(data, list):
-                return []
-
-            return [
-                NewsArticle.model_validate(article)
-                for article in data
-            ]
-
-        except (
-            json.JSONDecodeError,
-            OSError
-        ):
-            return []
-
-    # ======================================================
-    # Replace
-    # ======================================================
-
-    @classmethod
-    def save_all(
-        cls,
-        articles: list[NewsArticle]
-    ):
-
-        cls._ensure_file()
-        data = [
-            article.model_dump(mode="json")
-            for article in articles
+            for row in rows
         ]
 
-        with open(
-            DATA_FILE,
-            "w",
-            encoding="utf-8"
-        ) as file:
-
-            json.dump(
-                data,
-                file,
-                indent=4,
-                ensure_ascii=False
-            )
-
-    # ======================================================
-    # Add
-    # ======================================================
+    @classmethod
+    def get_existing_ids(cls) -> set[str]:
+        """Return all stored article IDs for fast exact deduplication."""
+        with Session(engine) as session:
+            ids = session.exec(select(NewsArticleDB.article_id)).all()
+        return set(ids)
 
     @classmethod
-    def add_articles(
+    def get_bucket_embeddings(
         cls,
-        new_articles: list[NewsArticle]
-    ):
+        lookback_days: int = 7,
+    ) -> Dict[Tuple[str, str], List[List[float]]]:
+        """Load stored 384-d embeddings grouped by (category, symbol|sector|'NIFTY')."""
+        cutoff = _utc_now() - timedelta(days=lookback_days)
+        stmt = select(
+            NewsArticleDB.category,
+            NewsArticleDB.symbol,
+            NewsArticleDB.sector,
+            NewsArticleDB.embedding,
+        ).where(
+            NewsArticleDB.embedding.is_not(None),
+            NewsArticleDB.fetched_at >= cutoff,
+        )
 
-        existing = cls.get_all()
+        buckets: Dict[Tuple[str, str], List[List[float]]] = {}
+        with Session(engine) as session:
+            rows = session.exec(stmt).all()
 
-        existing_ids = {
-            article.article_id
-            for article in existing
-        }
+        for category, symbol, sector, embedding in rows:
+            if not embedding:
+                continue
+            key = (category, symbol or sector or "NIFTY")
+            buckets.setdefault(key, []).append(embedding)
 
-        for article in new_articles:
+        return buckets
 
-            if article.article_id not in existing_ids:
+    @classmethod
+    def add_articles_with_embeddings(
+        cls,
+        items: List[Tuple[NewsArticle, List[float]]],
+    ) -> int:
+        """Insert unique articles along with their normalized embedding vectors."""
+        if not items:
+            return 0
 
-                existing.append(article)
-
-                existing_ids.add(
-                    article.article_id
+        with Session(engine) as session:
+            for article, embedding in items:
+                row = NewsArticleDB(
+                    article_id=article.article_id,
+                    category=article.category,
+                    symbol=article.symbol,
+                    sector=article.sector,
+                    query=article.query,
+                    title=article.title,
+                    sentiment=article.sentiment,
+                    sentiment_score=article.sentiment_score,
+                    source=article.source,
+                    published_at=_ensure_utc(article.published_at),
+                    google_news_url=article.google_news_url,
+                    embedding=embedding,
+                    fetched_at=_ensure_utc(article.fetched_at) or _utc_now(),
                 )
+                session.add(row)
+            session.commit()
 
-        cls.save_all(existing)
+        logger.info("Inserted %d unique news articles into DB.", len(items))
+        return len(items)
+
+    @classmethod
+    def prune_old_articles(cls, retention_days: Optional[int] = None) -> int:
+        """Delete news articles older than retention_days (default 14 days)."""
+        days = retention_days if retention_days is not None else settings.NEWS_RETENTION_DAYS
+        cutoff = _utc_now() - timedelta(days=days)
+
+        with Session(engine) as session:
+            result = session.exec(
+                delete(NewsArticleDB).where(
+                    (
+                        NewsArticleDB.published_at.is_not(None)
+                        & (NewsArticleDB.published_at < cutoff)
+                    )
+                    | (
+                        NewsArticleDB.published_at.is_(None)
+                        & (NewsArticleDB.fetched_at < cutoff)
+                    )
+                )
+            )
+            session.commit()
+            deleted = result.rowcount or 0
+
+        if deleted:
+            logger.info("Pruned %d news articles older than %d days.", deleted, days)
+        return deleted

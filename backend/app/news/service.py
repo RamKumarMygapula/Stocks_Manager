@@ -3,60 +3,56 @@ service.py
 
 Business logic for the News module.
 
-Responsibilities:
-    - Fetch stock news
-    - Fetch sector news
-    - Fetch market/NIFTY news
-    - Normalize GNews responses
-    - Filter irrelevant articles
-    - Remove duplicates
-    - Store news
-    - Return stored news
+Pipeline on refresh:
+1. Read portfolio symbols + cached company names/sectors from Neon DB (no Yahoo hits!).
+2. Fetch GNews headlines for stocks, unique sectors, and NIFTY 50.
+3. Run exact + semantic deduplication (all-MiniLM-L6-v2, threshold 0.82).
+4. Insert unique articles + 384-d embeddings into news_articles.
+5. Prune articles older than NEWS_RETENTION_DAYS (14 days).
 """
 
 import hashlib
-import json
+import logging
 import re
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Optional
+from email.utils import parsedate_to_datetime
+from typing import List, Optional, Tuple
+
 from gnews import GNews
+from sqlmodel import Session, select
+
+from app.db import engine
+from app.models import PortfolioHolding, StockFundamentalsCache
+from app.news.deduplicator import SemanticDeduplicator
+from app.news.repository import NewsRepository
 from app.news.schemas import NewsArticle
-from app.dashboard.service import DashboardService
 from app.news.sentiment import analyze_sentiment
 
+logger = logging.getLogger(__name__)
 
 # ==========================================================
 # Configuration
 # ==========================================================
 
-NEWS_FILE = Path("app/data/news.json")
 LOOKBACK = "7d"
 MAX_RESULTS_PER_QUERY = 5
 GNEWS_LANGUAGE = "en"
 GNEWS_COUNTRY = "IN"
+AUTO_REFRESH_HOURS = 15
+
 
 # ==========================================================
 # Helpers
 # ==========================================================
 
 def _utc_now() -> datetime:
-    """
-    Return the current UTC timestamp.
-    """
     return datetime.now(timezone.utc)
 
 
 def _normalize_text(text: str) -> str:
-    """
-    Normalize text for comparison.
-    Used mainly for:
-        - relevance checks
-        - duplicate detection
-    """
     text = text.lower()
-    text = re.sub(r"[^a-z0-9\s]", " ",text,)
-    text = re.sub(r"\s+"," ",text,)
+    text = re.sub(r"[^a-z0-9\s]", " ", text)
+    text = re.sub(r"\s+", " ", text)
     return text.strip()
 
 
@@ -65,45 +61,29 @@ def _create_article_id(
     source: Optional[str],
     published_at: Optional[datetime],
 ) -> str:
-    """
-    Create a stable article ID.
-    The same article should produce the same ID
-    when encountered again.
-    """
     raw = "|".join(
         [
             title or "",
             source or "",
-            published_at.isoformat()
-            if published_at
-            else "",
+            published_at.isoformat() if published_at else "",
         ]
     )
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
 
 
-def _parse_published_date(value):
-    """
-    Convert GNews publication date into a datetime.
-
-    GNews commonly returns dates such as:
-    'Wed, 20 Aug 2026 19:46:37 GMT'
-    """
+def _parse_published_date(value) -> Optional[datetime]:
     if not value:
         return None
-
     try:
-        from email.utils import parsedate_to_datetime
-
-        return parsedate_to_datetime(value)
+        dt = parsedate_to_datetime(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
     except (TypeError, ValueError, OverflowError):
         return None
 
 
 def _extract_source(article: dict) -> Optional[str]:
-    """
-    Extract publisher/source name from GNews response.
-    """
     publisher = article.get("publisher")
     if isinstance(publisher, dict):
         return publisher.get("title")
@@ -111,48 +91,39 @@ def _extract_source(article: dict) -> Optional[str]:
         return publisher
     return None
 
-def _is_relevant(title: str,query: str,category: str,) -> bool:
-    """
-    Basic relevance filter.
-    For stock news:
-        Require meaningful overlap between the company
-        query and the article title.
-    Sector and market news are less restrictive because
-    their queries are intentionally broad.
-    """
+
+def _is_relevant(title: str, query: str, category: str) -> bool:
     if not title:
         return False
     if category in {"sector", "market"}:
         return True
     title_normalized = _normalize_text(title)
     query_normalized = _normalize_text(query)
-    query_words = [
-        word
-        for word in query_normalized.split()
-        if len(word) >= 3
-    ]
+    query_words = [word for word in query_normalized.split() if len(word) >= 3]
     if not query_words:
         return True
-    matches = sum(
-        word in title_normalized
-        for word in query_words
-    )
-    # At least one meaningful company-name word
-    # should appear in the title.
-    return matches >= 1
+    return any(word in title_normalized for word in query_words)
 
-def _normalize_article(article: dict,category: str,symbol: Optional[str] = None,sector: Optional[str] = None,query: str = "",) -> Optional[NewsArticle]:
-    """
-    Convert a raw GNews article into our NewsArticle schema.
-    """
+
+def _normalize_article(
+    article: dict,
+    category: str,
+    symbol: Optional[str] = None,
+    sector: Optional[str] = None,
+    query: str = "",
+) -> Optional[NewsArticle]:
     title = article.get("title")
     if not title:
         return None
     source = _extract_source(article)
     published_at = _parse_published_date(article.get("published date"))
-    if not _is_relevant(title=title,query=query,category=category,):
+    if not _is_relevant(title=title, query=query, category=category):
         return None
-    article_id = _create_article_id(title=title,source=source,published_at=published_at,)
+    article_id = _create_article_id(
+        title=title,
+        source=source,
+        published_at=published_at,
+    )
     sentiment, sentiment_score = analyze_sentiment(title)
     return NewsArticle(
         article_id=article_id,
@@ -170,29 +141,7 @@ def _normalize_article(article: dict,category: str,symbol: Optional[str] = None,
     )
 
 
-def _deduplicate(
-    articles: list[NewsArticle],
-) -> list[NewsArticle]:
-    """
-    Remove duplicate articles.
-    Deduplication is primarily based on article_id.
-    """
-    seen = set()
-    unique_articles = []
-    for article in articles:
-        if article.article_id in seen:
-            continue
-        seen.add(article.article_id)
-        unique_articles.append(article)
-    return unique_articles
-
-# ==========================================================
-# GNews Client
-# ==========================================================
 def _create_gnews() -> GNews:
-    """
-    Create the configured GNews client.
-    """
     return GNews(
         language=GNEWS_LANGUAGE,
         country=GNEWS_COUNTRY,
@@ -200,37 +149,57 @@ def _create_gnews() -> GNews:
         max_results=MAX_RESULTS_PER_QUERY,
     )
 
-# ==========================================================
-# Stock News
-# ==========================================================
-def fetch_stock_news(symbol: str,company_name: str,sector: Optional[str] = None,) -> list[NewsArticle]:
+
+def _load_portfolio_targets() -> List[Tuple[str, str, Optional[str]]]:
     """
-    Fetch news for one stock.
-    Example:
-        symbol:
-            HFCL.NS
-        company_name:
-            HFCL LIMITED
-        sector:
-            Technology
-    The symbol is stored in our application.
-    The company name is sent to GNews.
+    Read (symbol, company_name, sector) directly from Neon Postgres
+    without triggering Yahoo Finance calls.
     """
+    with Session(engine) as session:
+        symbols = list(
+            dict.fromkeys(session.exec(select(PortfolioHolding.symbol)).all())
+        )
+        if not symbols:
+            return []
+        fund_rows = session.exec(
+            select(StockFundamentalsCache).where(
+                StockFundamentalsCache.symbol.in_(symbols)
+            )
+        ).all()
+        funds_by_sym = {r.symbol: r for r in fund_rows}
+
+    targets: List[Tuple[str, str, Optional[str]]] = []
+    for sym in symbols:
+        fund = funds_by_sym.get(sym)
+        company_name = (
+            fund.company_name
+            if fund and fund.company_name
+            else sym.replace(".NS", "").replace(".BO", "")
+        )
+        sector = fund.sector if fund and fund.sector and fund.sector != "Unknown" else None
+        targets.append((sym, company_name, sector))
+    return targets
+
+
+# ==========================================================
+# Fetchers
+# ==========================================================
+
+def fetch_stock_news(
+    symbol: str,
+    company_name: str,
+    sector: Optional[str] = None,
+) -> List[NewsArticle]:
     query = company_name.strip()
     news = _create_gnews()
     try:
         raw_articles = news.get_news(query)
     except Exception as exc:
-        print(
-            f"[NEWS] Stock fetch failed "
-            f"for {symbol}: {exc}"
-        )
+        logger.warning("[NEWS] Stock fetch failed for %s: %s", symbol, exc)
         return []
-    articles = []
-    for raw_article in raw_articles[
-        :MAX_RESULTS_PER_QUERY
-    ]:
 
+    articles = []
+    for raw_article in raw_articles[:MAX_RESULTS_PER_QUERY]:
         article = _normalize_article(
             article=raw_article,
             category="stock",
@@ -240,170 +209,49 @@ def fetch_stock_news(symbol: str,company_name: str,sector: Optional[str] = None,
         )
         if article:
             articles.append(article)
-    return _deduplicate(articles)
+    return articles
 
-# ==========================================================
-# Sector News
-# ==========================================================
-def fetch_sector_news(sector: str,) -> list[NewsArticle]:
-    """
-    Fetch news related to an investment sector.
-    Example:
-        Technology
-            ↓
-        India Technology sector stocks
-    """
+
+def fetch_sector_news(sector: str) -> List[NewsArticle]:
     query = f"India {sector} sector stocks"
     news = _create_gnews()
     try:
         raw_articles = news.get_news(query)
     except Exception as exc:
-        print(
-            f"[NEWS] Sector fetch failed "
-            f"for {sector}: {exc}"
-        )
+        logger.warning("[NEWS] Sector fetch failed for %s: %s", sector, exc)
         return []
-    articles = []
-    for raw_article in raw_articles[
-        :MAX_RESULTS_PER_QUERY
-    ]:
 
+    articles = []
+    for raw_article in raw_articles[:MAX_RESULTS_PER_QUERY]:
         article = _normalize_article(
             article=raw_article,
             category="sector",
             sector=sector,
             query=query,
         )
-
         if article:
             articles.append(article)
+    return articles
 
-    return _deduplicate(articles)
 
-
-# ==========================================================
-# Market News
-# ==========================================================
-
-def fetch_market_news() -> list[NewsArticle]:
-    """
-    Fetch overall Indian market / NIFTY 50 news.
-    """
-
+def fetch_market_news() -> List[NewsArticle]:
     query = '"NIFTY 50"'
-
     news = _create_gnews()
-
     try:
         raw_articles = news.get_news(query)
-
     except Exception as exc:
-        print(
-            f"[NEWS] Market fetch failed: {exc}"
-        )
+        logger.warning("[NEWS] Market fetch failed: %s", exc)
         return []
 
     articles = []
-
-    for raw_article in raw_articles[
-        :MAX_RESULTS_PER_QUERY
-    ]:
-
+    for raw_article in raw_articles[:MAX_RESULTS_PER_QUERY]:
         article = _normalize_article(
             article=raw_article,
             category="market",
             query=query,
         )
-
         if article:
             articles.append(article)
-
-    return _deduplicate(articles)
-
-
-# ==========================================================
-# Storage
-# ==========================================================
-
-def _ensure_news_file() -> None:
-    """
-    Create the news JSON file if it doesn't exist.
-    """
-    NEWS_FILE.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-    if not NEWS_FILE.exists():
-        NEWS_FILE.write_text(
-            "[]",
-            encoding="utf-8",
-        )
-
-
-def _save_news(
-    articles: list[NewsArticle],
-) -> None:
-    """
-    Save normalized news articles to JSON.
-    """
-    _ensure_news_file()
-    data = [
-        article.model_dump(
-            mode="json"
-        )
-        for article in articles
-    ]
-    NEWS_FILE.write_text(
-        json.dumps(
-            data,
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-
-
-def _load_news() -> list[NewsArticle]:
-    """
-    Load previously stored news.
-    """
-
-    _ensure_news_file()
-
-    try:
-
-        raw_data = json.loads(
-            NEWS_FILE.read_text(
-                encoding="utf-8"
-            )
-        )
-
-    except (json.JSONDecodeError, OSError):
-
-        return []
-
-    articles = []
-
-    for item in raw_data:
-
-        # ----------------------------------------------------------
-        # Analyze sentiment for older articles that do not yet
-        # have sentiment information.
-        # ----------------------------------------------------------
-
-        if not item.get("sentiment"):
-
-            sentiment, sentiment_score = analyze_sentiment(
-                item.get("title", "")
-            )
-
-            item["sentiment"] = sentiment
-            item["sentiment_score"] = sentiment_score
-
-        articles.append(
-            NewsArticle(**item)
-        )
-
     return articles
 
 
@@ -412,148 +260,66 @@ def _load_news() -> list[NewsArticle]:
 # ==========================================================
 
 class NewsService:
-    """
-    Main service used by the FastAPI router.
-    """
+    """Main service used by the FastAPI news router."""
 
     @staticmethod
-    def get_all_news() -> list[NewsArticle]:
-        """
-        Return stored news.
-
-        Automatically refresh news when the stored articles
-        are older than 15 hours.
-        """
-
-        articles = _load_news()
-
-        # No stored news → fetch immediately
+    def get_all_news() -> List[NewsArticle]:
+        """Return stored news from Neon; auto-refresh if empty or >15h old."""
+        articles = NewsRepository.get_all()
         if not articles:
             return NewsService.refresh_news()
 
-        # Find the latest fetch timestamp
-        fetched_times = [
-            article.fetched_at
-            for article in articles
-            if article.fetched_at is not None
-        ]
-
-        # If timestamps are unavailable, keep existing data
+        fetched_times = [a.fetched_at for a in articles if a.fetched_at is not None]
         if not fetched_times:
             return articles
 
         latest_fetched_at = max(fetched_times)
-
-        # Make sure timestamp is timezone-aware
         if latest_fetched_at.tzinfo is None:
-            latest_fetched_at = latest_fetched_at.replace(
-                tzinfo=timezone.utc
-            )
+            latest_fetched_at = latest_fetched_at.replace(tzinfo=timezone.utc)
 
-        age = _utc_now() - latest_fetched_at
-
-        # Refresh only after 15 hours
-        if age.total_seconds() >= 15 * 60 * 60:
+        age_seconds = (_utc_now() - latest_fetched_at).total_seconds()
+        if age_seconds >= AUTO_REFRESH_HOURS * 3600:
             return NewsService.refresh_news()
 
         return articles
 
     @staticmethod
-    def refresh_news() -> list[NewsArticle]:
-        """
-        Fetch and store fresh news.
+    def refresh_news() -> List[NewsArticle]:
+        """Fetch fresh news, semantically deduplicate, persist, and prune >14d."""
+        targets = _load_portfolio_targets()
+        candidates: List[NewsArticle] = []
 
-        Sources:
-            1. Invested stocks
-            2. Invested sectors
-            3. NIFTY 50 / market
-
-        NOTE:
-        Portfolio information will be connected here
-        using the existing dashboard/portfolio data.
-        """
-
-        all_articles: list[NewsArticle] = []
-        # --------------------------------------------------
-        # TODO:
-        # Connect this section to the existing portfolio
-        # data from our dashboard.
-        #
-        # Expected structure:
-        #
-        # [
-        #     {
-        #         "symbol": "HFCL.NS",
-        #         "company_name": "HFCL LIMITED",
-        #         "sector": "Technology"
-        #     }
-        # ]
-        # --------------------------------------------------
-
-        try:
-            portfolio = DashboardService.get_portfolio()
-
-        except Exception as exc:
-            print(
-                f"[NEWS] Failed to load portfolio: {exc}"
+        # 1. Stock news
+        for symbol, company_name, sector in targets:
+            candidates.extend(
+                fetch_stock_news(
+                    symbol=symbol,
+                    company_name=company_name,
+                    sector=sector,
+                )
             )
-            portfolio = []
-        print(portfolio)
-        # --------------------------------------------------
-        # Stock news
-        # --------------------------------------------------
 
-        for stock in portfolio:
-            articles = fetch_stock_news(
-                symbol=stock.symbol,
-                company_name=stock.company_name,
-                sector=stock.sector,
-            )
-            all_articles.extend(
-                articles
-            )
-        # --------------------------------------------------
-        # Unique sectors
-        # --------------------------------------------------
-        sectors = {
-            stock.sector
-            for stock in portfolio
-            if stock.sector
-        }
-
+        # 2. Unique sector news
+        sectors = {sector for _, _, sector in targets if sector}
         for sector in sectors:
-            articles = fetch_sector_news(
-                sector=sector
-            )
-            all_articles.extend(
-                articles
-            )
-        # --------------------------------------------------
-        # Market / NIFTY news
-        # --------------------------------------------------
-        all_articles.extend(fetch_market_news())
+            candidates.extend(fetch_sector_news(sector=sector))
 
-        # --------------------------------------------------
-        # Final deduplication
-        # --------------------------------------------------
+        # 3. Market / NIFTY news
+        candidates.extend(fetch_market_news())
 
-        all_articles = _deduplicate(all_articles)
+        # 4. Exact + Semantic deduplication against DB
+        existing_ids = NewsRepository.get_existing_ids()
+        existing_embeddings = NewsRepository.get_bucket_embeddings(lookback_days=7)
 
-        # --------------------------------------------------
-        # Sort newest first
-        # --------------------------------------------------
-
-        all_articles.sort(
-            key=lambda article: (
-                article.published_at
-                or datetime.min
-            ),
-            reverse=True,
+        deduplicator = SemanticDeduplicator()
+        unique_items = deduplicator.deduplicate_with_embeddings(
+            candidates=candidates,
+            existing_ids=existing_ids,
+            existing_bucket_embeddings=existing_embeddings,
         )
 
-        # --------------------------------------------------
-        # Store
-        # --------------------------------------------------
-        _save_news(all_articles)
+        # 5. Insert unique articles + prune old rows
+        NewsRepository.add_articles_with_embeddings(unique_items)
+        NewsRepository.prune_old_articles()
 
-        return all_articles
+        return NewsRepository.get_all()

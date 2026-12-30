@@ -1,187 +1,135 @@
 """
 repository.py
 
-Repository layer for Portfolio.
+Repository layer for Portfolio backed by Neon PostgreSQL (SQLModel).
 
 Responsibilities:
-1. Read portfolio from JSON
-2. Write portfolio to JSON
-3. CRUD Operations
+1. Read holdings from portfolio_holdings
+2. CRUD Operations
 
 NOTE:
 No business logic should be added here.
 """
 
-# ==========================================================
-# Standard Library Imports
-# ==========================================================
-
-import json
 import logging
 from typing import List, Optional
-# ==========================================================
-# Local Imports
-# ==========================================================
-from app.config import PORTFOLIO_FILE
+
+from sqlmodel import Session, select
+
+from app.db import engine
+from app.models import PortfolioHolding
 from app.dashboard.schemas import (
     Portfolio,
     CreatePortfolio,
     UpdatePortfolio,
 )
 
-# ==========================================================
-# Logger
-# ==========================================================
-
 logger = logging.getLogger(__name__)
 
+
+def _to_schema(row: PortfolioHolding) -> Portfolio:
+    return Portfolio(
+        id=row.id,
+        symbol=row.symbol,
+        buy_date=row.buy_date,
+        buy_price=row.buy_price,
+        quantity=row.quantity,
+        notes=row.notes or "",
+    )
+
+
 class PortfolioRepository:
-    @staticmethod
-    def _read_json() -> dict:
-        """
-        Read portfolio.json
-        """
-        try:
-            with open(PORTFOLIO_FILE, "r", encoding="utf-8") as file:
-                return json.load(file)
-        except FileNotFoundError:
-            logger.warning("portfolio.json not found. Creating new structure.")
-            return {"portfolio": []}
-        except json.JSONDecodeError:
-            logger.error("Invalid JSON format.")
-            raise
-        except Exception as ex:
-            logger.exception(ex)
-            raise
-
-    @staticmethod
-    def _write_json(data: dict) -> None:        
-        """
-        Write data into portfolio.json
-        """
-        try:
-            with open(PORTFOLIO_FILE, "w", encoding="utf-8") as file:
-                json.dump(
-                    data,
-                    file,
-                    indent=4,
-                    default=str
-                )
-        except Exception as ex:
-            logger.exception(ex)
-            raise
+    @classmethod
+    def get_all(cls, session: Optional[Session] = None) -> List[Portfolio]:
+        """Return all holdings ordered by ID."""
+        stmt = select(PortfolioHolding).order_by(PortfolioHolding.id)
+        if session is not None:
+            rows = session.exec(stmt).all()
+            return [_to_schema(row) for row in rows]
+        with Session(engine) as s:
+            rows = s.exec(stmt).all()
+            return [_to_schema(row) for row in rows]
 
     @classmethod
-    def get_all(cls) -> List[Portfolio]:
-        """
-        Returns all holdings.
-        """
-        data = cls._read_json()
-        return [
-            Portfolio(**item)
-            for item in data.get("portfolio", [])
-        ]
+    def get_by_id(
+        cls,
+        portfolio_id: int,
+        session: Optional[Session] = None,
+    ) -> Optional[Portfolio]:
+        """Get one holding using ID."""
+        if session is not None:
+            row = session.get(PortfolioHolding, portfolio_id)
+            return _to_schema(row) if row else None
+        with Session(engine) as s:
+            row = s.get(PortfolioHolding, portfolio_id)
+            return _to_schema(row) if row else None
 
     @classmethod
-    def get_by_id(cls, portfolio_id: int) -> Optional[Portfolio]:
-        """
-        Get one holding using ID.
-        """
-
-        portfolio = cls.get_all()
-
-        for holding in portfolio:
-
-            if holding.id == portfolio_id:
-                return holding
-
-        return None
-
-    @classmethod
-    def generate_next_id(cls) -> int:
-        """
-        Generate next available ID.
-        """
-
-        portfolio = cls.get_all()
-        if not portfolio:
-            return 1
-        return max(item.id for item in portfolio) + 1
-
-    @classmethod
-    def add(cls, stock: CreatePortfolio) -> Portfolio:
-        """
-        Add a new stock.
-        """
-
-        data = cls._read_json()
-        new_stock = Portfolio(
-            id=cls.generate_next_id(),
-            **stock.model_dump()
-        )
-        data["portfolio"].append(
-            new_stock.model_dump(mode="json")
-        )
-        cls._write_json(data)
-        logger.info(
-            "Added stock %s",
-            new_stock.symbol
-        )
-        return new_stock
+    def add(
+        cls,
+        stock: CreatePortfolio,
+        session: Optional[Session] = None,
+    ) -> Portfolio:
+        """Add a new stock holding."""
+        row = PortfolioHolding(**stock.model_dump())
+        if session is not None:
+            session.add(row)
+            session.commit()
+            session.refresh(row)
+            logger.info("Added stock %s (id=%s)", row.symbol, row.id)
+            return _to_schema(row)
+        with Session(engine) as s:
+            s.add(row)
+            s.commit()
+            s.refresh(row)
+            logger.info("Added stock %s (id=%s)", row.symbol, row.id)
+            return _to_schema(row)
 
     @classmethod
     def update(
         cls,
         portfolio_id: int,
-        stock: UpdatePortfolio
+        stock: UpdatePortfolio,
+        session: Optional[Session] = None,
     ) -> Portfolio:
-        """
-        Update existing holding.
-        """
+        """Update an existing holding."""
+        update_values = stock.model_dump(exclude_unset=True, exclude_none=True)
 
-        data = cls._read_json()
-        updated = None
-        for item in data["portfolio"]:
-            if item["id"] == portfolio_id:
-                update_values = stock.model_dump(
-                    exclude_unset=True,
-                    exclude_none=True
-                )
-                item.update(update_values)
-                updated = Portfolio(**item)
-                break
-        if updated is None:
-            raise ValueError(
-                f"Portfolio ID {portfolio_id} not found."
-            )
-        cls._write_json(data)
-        logger.info(
-            "Updated Portfolio ID %d",
-            portfolio_id
-        )
+        def _do_update(s: Session) -> Portfolio:
+            row = s.get(PortfolioHolding, portfolio_id)
+            if row is None:
+                raise ValueError(f"Portfolio ID {portfolio_id} not found.")
+            for field, value in update_values.items():
+                setattr(row, field, value)
+            s.add(row)
+            s.commit()
+            s.refresh(row)
+            logger.info("Updated Portfolio ID %d", portfolio_id)
+            return _to_schema(row)
 
-        return updated
+        if session is not None:
+            return _do_update(session)
+        with Session(engine) as s:
+            return _do_update(s)
 
     @classmethod
-    def delete(cls, portfolio_id: int) -> bool:
-        """
-        Delete stock.
-        """
+    def delete(
+        cls,
+        portfolio_id: int,
+        session: Optional[Session] = None,
+    ) -> bool:
+        """Delete a stock holding by ID."""
 
-        data = cls._read_json()
-        original_count = len(data["portfolio"])
-        data["portfolio"] = [
-            item
-            for item in data["portfolio"]
-            if item["id"] != portfolio_id
-        ]
+        def _do_delete(s: Session) -> bool:
+            row = s.get(PortfolioHolding, portfolio_id)
+            if row is None:
+                return False
+            s.delete(row)
+            s.commit()
+            logger.info("Deleted Portfolio ID %d", portfolio_id)
+            return True
 
-        deleted = len(data["portfolio"]) != original_count
-
-        if deleted:
-            cls._write_json(data)
-            logger.info(
-                "Deleted Portfolio ID %d",
-                portfolio_id
-            )
-        return deleted
+        if session is not None:
+            return _do_delete(session)
+        with Session(engine) as s:
+            return _do_delete(s)
