@@ -1,0 +1,72 @@
+{
+  "updated_at": "2026-10-11T13:29:44.213444Z",
+  "count": 3,
+  "ipos": [
+    {
+      "id": "ravitaengineeringservices-ipo",
+      "name": "Ravita Engineering Services Limited",
+      "symbol": "RAVITA",
+      "board": "SME",
+      "status": "upcoming",
+      "open_date": "2026-10-13",
+      "close_date": "2026-10-15",
+      "listing_date": null,
+      "price_min": 105.0,
+      "price_max": 112.0,
+      "lot_size": 1200,
+      "gmp": {
+        "value": 12.0,
+        "min": 12.0,
+        "max": 12.0,
+        "source": "GMP Today",
+        "source_count": 3,
+        "confidence": "medium",
+        "updated_at": null
+      }
+    },
+    {
+      "id": "vaibhavvyapaar-ipo",
+      "name": "Vaibhav Vyapaar Limited",
+      "symbol": "LOANFRONT",
+      "board": "SME",
+      "status": "upcoming",
+      "open_date": "2026-10-13",
+      "close_date": "2026-10-15",
+      "listing_date": null,
+      "price_min": 51.0,
+      "price_max": 54.0,
+      "lot_size": 2000,
+      "gmp": {
+        "value": null,
+        "min": null,
+        "max": null,
+        "source": null,
+        "source_count": 0,
+        "confidence": null,
+        "updated_at": null
+      }
+    },
+    {
+      "id": "hdfireprotect-ipo",
+      "name": "HD Fire Protect Limited",
+      "symbol": "HDFIRE",
+      "board": "MAINBOARD",
+      "status": "upcoming",
+      "open_date": "2026-10-13",
+      "close_date": "2026-10-15",
+      "listing_date": "2026-10-21",
+      "price_min": 258.0,
+      "price_max": 271.0,
+      "lot_size": 55,
+      "gmp": {
+        "value": 76.0,
+        "min": 72.0,
+        "max": 77.0,
+        "source": "GMP Today",
+        "source_count": 4,
+        "confidence": "high",
+        "updated_at": null
+      }
+    }
+  ]
+}

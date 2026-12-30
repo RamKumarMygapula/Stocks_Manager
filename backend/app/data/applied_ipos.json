@@ -1,0 +1,23 @@
+{
+  "applications": [
+    {
+      "ipo_id": "manual-1791730000859",
+      "ipo_name": "NSE",
+      "applied_date": "2026-09-18",
+      "lots_applied": 1,
+      "lot_size": 8,
+      "price_per_share": 1785.0,
+      "allotment_status": "allotted",
+      "lots_allotted": 1,
+      "listing_price": 1785.0,
+      "listing_date": "2026-09-23",
+      "notes": "Alloted",
+      "id": "79074e46-aeb4-4236-880c-70bcc54112a7",
+      "shares_applied": 8,
+      "application_amount": 14280.0,
+      "shares_allotted": 8,
+      "allotted_amount": 14280.0,
+      "listing_profit_loss": 0.0
+    }
+  ]
+}
