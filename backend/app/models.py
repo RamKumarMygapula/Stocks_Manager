@@ -108,3 +108,78 @@ class NewsArticleDB(SQLModel, table=True):
         default_factory=_utc_now,
         sa_column=Column(DateTime(timezone=True), nullable=False),
     )
+
+
+# ==========================================================
+# Milestone 2 Tables
+# ==========================================================
+
+
+class StockDirectory(SQLModel, table=True):
+    """Canonical NSE/BSE stock directory used for autocomplete and ticker resolution."""
+
+    __tablename__ = "stock_directory"
+
+    symbol: str = Field(primary_key=True, max_length=32)  # e.g. TATASTEEL.NS
+    base_symbol: str = Field(index=True, max_length=24)   # e.g. TATASTEEL
+    company_name: str = Field(index=True, max_length=255)
+    exchange: str = Field(default="NSE", max_length=8)    # NSE | BSE
+    isin: Optional[str] = Field(default=None, max_length=20)
+
+
+class StockAnalysisCache(SQLModel, table=True):
+    """Cached structured AnalysisResponse per symbol (default 6h TTL)."""
+
+    __tablename__ = "stock_analysis_cache"
+
+    symbol: str = Field(primary_key=True, max_length=32)
+    analysis_payload: dict = Field(
+        sa_column=Column(
+            JSON().with_variant(JSONB(), "postgresql"),
+            nullable=False,
+        ),
+    )
+    alignment_score: int = Field(default=50)
+    conviction_label: str = Field(max_length=32)
+    updated_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+class AiAuditLog(SQLModel, table=True):
+    """Observability & governance log row linking 1-to-1 with a LangSmith trace."""
+
+    __tablename__ = "ai_audit_logs"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    run_id: str = Field(index=True, max_length=64)
+    page: str = Field(default="analysis", max_length=32)
+    symbol: str = Field(index=True, max_length=32)
+    mcp_tools_called: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(
+            JSON().with_variant(JSONB(), "postgresql"),
+            nullable=False,
+        ),
+    )
+    models_used: dict[str, str] = Field(
+        default_factory=dict,
+        sa_column=Column(
+            JSON().with_variant(JSONB(), "postgresql"),
+            nullable=False,
+        ),
+    )
+    numeric_guardrail_passed: bool = Field(default=True)
+    policy_guardrail_passed: bool = Field(default=True)
+    citation_score: float = Field(default=0.0)
+    retry_count: int = Field(default=0)
+    latency_ms: int = Field(default=0)
+    governance_notes: Optional[str] = Field(
+        default=None,
+        sa_column=Column(Text, nullable=True),
+    )
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )

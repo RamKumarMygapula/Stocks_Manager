@@ -18,6 +18,7 @@ from typing import Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import yfinance as yf
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlmodel import Session, select
 
 from app.config import settings
@@ -224,23 +225,33 @@ def _upsert_cache(
     quote_payloads: List[dict],
     fund_payloads: List[dict],
 ) -> None:
-    for payload in quote_payloads:
-        row = session.get(StockQuoteCache, payload["symbol"])
-        if row is None:
-            session.add(StockQuoteCache(**payload))
-        else:
-            for k, v in payload.items():
-                setattr(row, k, v)
-            session.add(row)
+    """Atomic upsert so parallel LangGraph specialists never collide on PK insert."""
+    is_pg = session.get_bind().dialect.name == "postgresql"
 
-    for payload in fund_payloads:
-        row = session.get(StockFundamentalsCache, payload["symbol"])
-        if row is None:
-            session.add(StockFundamentalsCache(**payload))
-        else:
-            for k, v in payload.items():
-                setattr(row, k, v)
-            session.add(row)
+    if is_pg:
+        for payload in quote_payloads:
+            stmt = pg_insert(StockQuoteCache).values(**payload)
+            update_cols = {k: stmt.excluded[k] for k in payload if k != "symbol"}
+            session.exec(
+                stmt.on_conflict_do_update(
+                    index_elements=["symbol"],
+                    set_=update_cols,
+                )
+            )
+        for payload in fund_payloads:
+            stmt = pg_insert(StockFundamentalsCache).values(**payload)
+            update_cols = {k: stmt.excluded[k] for k in payload if k != "symbol"}
+            session.exec(
+                stmt.on_conflict_do_update(
+                    index_elements=["symbol"],
+                    set_=update_cols,
+                )
+            )
+    else:
+        for payload in quote_payloads:
+            session.merge(StockQuoteCache(**payload))
+        for payload in fund_payloads:
+            session.merge(StockFundamentalsCache(**payload))
 
     if quote_payloads or fund_payloads:
         session.commit()
@@ -314,14 +325,14 @@ class MarketService:
                 for p in new_funds:
                     funds_by_sym[p["symbol"]] = StockFundamentalsCache(**p)
 
-        return {
-            sym: _build_live_stock_data(
-                sym,
-                quotes_by_sym.get(sym),
-                funds_by_sym.get(sym),
-            )
-            for sym in unique_symbols
-        }
+            return {
+                sym: _build_live_stock_data(
+                    sym,
+                    quotes_by_sym.get(sym),
+                    funds_by_sym.get(sym),
+                )
+                for sym in unique_symbols
+            }
 
     @classmethod
     def get_stock_data(cls, symbol: str) -> LiveStockData:
@@ -356,48 +367,48 @@ class MarketService:
                 quote = session.get(StockQuoteCache, symbol)
                 fund = session.get(StockFundamentalsCache, symbol)
 
-        current_price = safe_float(quote.current_price if quote else None, None)
-        previous_close = safe_float(quote.previous_close if quote else None, None)
+            current_price = safe_float(quote.current_price if quote else None, None)
+            previous_close = safe_float(quote.previous_close if quote else None, None)
 
-        today_change = None
-        today_change_percent = None
-        if (
-            current_price is not None
-            and previous_close is not None
-            and previous_close != 0
-        ):
-            today_change = current_price - previous_close
-            today_change_percent = (today_change / previous_close) * 100
+            today_change = None
+            today_change_percent = None
+            if (
+                current_price is not None
+                and previous_close is not None
+                and previous_close != 0
+            ):
+                today_change = current_price - previous_close
+                today_change_percent = (today_change / previous_close) * 100
 
-        return {
-            "symbol": symbol,
-            "company_name": (fund.company_name if fund and fund.company_name else symbol),
-            "sector": (fund.sector if fund and fund.sector else "Unknown"),
-            "market": {
-                "current_price": current_price,
-                "previous_close": previous_close,
-                "today_change": round(today_change, 2) if today_change is not None else None,
-                "today_change_percent": (
-                    round(today_change_percent, 2)
-                    if today_change_percent is not None
-                    else None
-                ),
-                "week_52_high": safe_float(fund.week_52_high if fund else None, None),
-                "week_52_low": safe_float(fund.week_52_low if fund else None, None),
-                "volume": safe_int(quote.volume if quote else None, None),
-                "market_cap": safe_float(quote.market_cap if quote else None, None),
-            },
-            "fundamentals": {
-                "revenue": safe_float(fund.revenue if fund else None, None),
-                "profit": safe_float(fund.profit if fund else None, None),
-                "eps": safe_float(fund.eps if fund else None, None),
-                "pe_ratio": safe_float(fund.pe_ratio if fund else None, None),
-                "pb_ratio": safe_float(fund.pb_ratio if fund else None, None),
-                "book_value": safe_float(fund.book_value if fund else None, None),
-                "debt": safe_float(fund.debt if fund else None, None),
-                "debt_equity": safe_float(fund.debt_equity if fund else None, None),
-                "roe": safe_float(fund.roe if fund else None, None),
-                "roce": safe_float(fund.roce if fund else None, None),
-                "dividend_yield": safe_float(fund.dividend_yield if fund else None, None),
-            },
-        }
+            return {
+                "symbol": symbol,
+                "company_name": (fund.company_name if fund and fund.company_name else symbol),
+                "sector": (fund.sector if fund and fund.sector else "Unknown"),
+                "market": {
+                    "current_price": current_price,
+                    "previous_close": previous_close,
+                    "today_change": round(today_change, 2) if today_change is not None else None,
+                    "today_change_percent": (
+                        round(today_change_percent, 2)
+                        if today_change_percent is not None
+                        else None
+                    ),
+                    "week_52_high": safe_float(fund.week_52_high if fund else None, None),
+                    "week_52_low": safe_float(fund.week_52_low if fund else None, None),
+                    "volume": safe_int(quote.volume if quote else None, None),
+                    "market_cap": safe_float(quote.market_cap if quote else None, None),
+                },
+                "fundamentals": {
+                    "revenue": safe_float(fund.revenue if fund else None, None),
+                    "profit": safe_float(fund.profit if fund else None, None),
+                    "eps": safe_float(fund.eps if fund else None, None),
+                    "pe_ratio": safe_float(fund.pe_ratio if fund else None, None),
+                    "pb_ratio": safe_float(fund.pb_ratio if fund else None, None),
+                    "book_value": safe_float(fund.book_value if fund else None, None),
+                    "debt": safe_float(fund.debt if fund else None, None),
+                    "debt_equity": safe_float(fund.debt_equity if fund else None, None),
+                    "roe": safe_float(fund.roe if fund else None, None),
+                    "roce": safe_float(fund.roce if fund else None, None),
+                    "dividend_yield": safe_float(fund.dividend_yield if fund else None, None),
+                },
+            }

@@ -14,6 +14,7 @@ import {
 } from "react";
 
 import ConfirmDialog from "../../components/common/ConfirmDialog";
+import StockAutocomplete from "../../../../components/StockAutocomplete";
 
 import { useAddStock } from "../../hooks/useAddStock";
 import { useUpdateStock } from "../../hooks/useUpdateStock";
@@ -205,12 +206,10 @@ export default function AddStockDialog({
                     mt={1}
                 >
 
-                    <TextField
+                    <StockAutocomplete
                         label="Stock Symbol"
                         value={symbol}
-                        onChange={(e) =>
-                            setSymbol(e.target.value)
-                        }
+                        onChange={(sym) => setSymbol(sym)}
                         fullWidth
                     />
 

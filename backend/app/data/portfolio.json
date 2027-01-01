@@ -12,8 +12,8 @@
             "id": 7,
             "symbol": "HFCL.NS",
             "buy_date": "2025-01-20",
-            "buy_price": 96.35,
-            "quantity": 100,
+            "buy_price": 93.13,
+            "quantity": 70,
             "notes": ""
         },
         {
@@ -28,8 +28,8 @@
             "id": 9,
             "symbol": "SUZLON.NS",
             "buy_date": "2026-01-09",
-            "buy_price": 47.17,
-            "quantity": 240,
+            "buy_price": 45.63,
+            "quantity": 540,
             "notes": ""
         },
         {
@@ -54,6 +54,14 @@
             "buy_date": "2025-01-07",
             "buy_price": 1477.2,
             "quantity": 2,
+            "notes": ""
+        },
+        {
+            "id": 13,
+            "symbol": "NSE.BO",
+            "buy_date": "2026-09-23",
+            "buy_price": 1785.0,
+            "quantity": 8,
             "notes": ""
         }
     ]

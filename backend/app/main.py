@@ -6,6 +6,8 @@ from app.db import init_db
 from app.dashboard.router import router as dashboard_router
 from app.news.router import router as news_router
 from app.ipo.router import router as ipo_router
+from app.stocks.router import router as stocks_router
+from app.analysis.router import router as analysis_router
 
 
 @asynccontextmanager
@@ -38,3 +40,5 @@ app.add_middleware(
 app.include_router(dashboard_router)
 app.include_router(news_router)
 app.include_router(ipo_router)
+app.include_router(stocks_router)
+app.include_router(analysis_router)

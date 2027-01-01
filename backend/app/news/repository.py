@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 from sqlalchemy import delete
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlmodel import Session, select
 
 from app.config import settings
@@ -122,31 +123,38 @@ class NewsRepository:
         cls,
         items: List[Tuple[NewsArticle, List[float]]],
     ) -> int:
-        """Insert unique articles along with their normalized embedding vectors."""
+        """Insert unique articles atomically so parallel LangGraph nodes never collide on PK."""
         if not items:
             return 0
 
         with Session(engine) as session:
+            is_pg = session.get_bind().dialect.name == "postgresql"
             for article, embedding in items:
-                row = NewsArticleDB(
-                    article_id=article.article_id,
-                    category=article.category,
-                    symbol=article.symbol,
-                    sector=article.sector,
-                    query=article.query,
-                    title=article.title,
-                    sentiment=article.sentiment,
-                    sentiment_score=article.sentiment_score,
-                    source=article.source,
-                    published_at=_ensure_utc(article.published_at),
-                    google_news_url=article.google_news_url,
-                    embedding=embedding,
-                    fetched_at=_ensure_utc(article.fetched_at) or _utc_now(),
-                )
-                session.add(row)
+                payload = {
+                    "article_id": article.article_id,
+                    "category": article.category,
+                    "symbol": article.symbol,
+                    "sector": article.sector,
+                    "query": article.query,
+                    "title": article.title,
+                    "sentiment": article.sentiment,
+                    "sentiment_score": article.sentiment_score,
+                    "source": article.source,
+                    "published_at": _ensure_utc(article.published_at),
+                    "google_news_url": article.google_news_url,
+                    "embedding": embedding,
+                    "fetched_at": _ensure_utc(article.fetched_at) or _utc_now(),
+                }
+                if is_pg:
+                    stmt = pg_insert(NewsArticleDB).values(**payload)
+                    session.exec(
+                        stmt.on_conflict_do_nothing(index_elements=["article_id"])
+                    )
+                else:
+                    session.merge(NewsArticleDB(**payload))
             session.commit()
 
-        logger.info("Inserted %d unique news articles into DB.", len(items))
+        logger.info("Upserted %d unique news articles into DB.", len(items))
         return len(items)
 
     @classmethod
