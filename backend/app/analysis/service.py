@@ -14,12 +14,21 @@ from datetime import datetime, timezone
 from app.analysis.graph import analysis_graph
 from app.analysis.repository import AnalysisRepository
 from app.analysis.schemas import AnalysisResponse
+from app.mcp_server.tools import get_portfolio_exposure
+from app.stocks.service import StockSearchService
 
 
 class AnalysisService:
     @classmethod
     def analyze_stock(cls, symbol: str, refresh: bool = False) -> AnalysisResponse:
-        canonical = symbol.strip().upper()
+        cleaned = symbol.strip().upper()
+
+        # Auto-resolve bare symbols or company names missing .NS / .BO
+        if not (cleaned.endswith(".NS") or cleaned.endswith(".BO")):
+            matches = StockSearchService.search(cleaned, limit=1)
+            canonical = matches[0].symbol if matches else f"{cleaned}.NS"
+        else:
+            canonical = cleaned
 
         # 1. Cache check (0 LLM tokens on fresh hit)
         if not refresh:
@@ -27,6 +36,13 @@ class AnalysisService:
             if cached_row is not None:
                 payload = dict(cached_row.analysis_payload)
                 payload["cached"] = True
+                # Recompute portfolio_fit live on every cache hit (0 LLM tokens)
+                # so holding edits or overall portfolio value changes are immediately reflected
+                target_sector = payload.get("sector") or (
+                    payload.get("market_snapshot", {}).get("sector", "Unknown")
+                )
+                live_fit = get_portfolio_exposure(canonical, target_sector)
+                payload["portfolio_fit"] = live_fit.model_dump(mode="json")
                 return AnalysisResponse.model_validate(payload)
 
         # 2. Fresh LangGraph run with LangSmith trace metadata

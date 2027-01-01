@@ -1,4 +1,4 @@
-import { useState } from "react";
+import React, { useState } from "react";
 import {
     Alert,
     Box,
@@ -10,17 +10,25 @@ import {
     LinearProgress,
     Paper,
     Stack,
+    Tooltip,
     Typography,
 } from "@mui/material";
 import RefreshIcon from "@mui/icons-material/Refresh";
+import StopCircleIcon from "@mui/icons-material/StopCircle";
 import OpenInNewIcon from "@mui/icons-material/OpenInNew";
 import VerifiedUserIcon from "@mui/icons-material/VerifiedUser";
 import WarningAmberIcon from "@mui/icons-material/WarningAmber";
+import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
+import { useQueryClient } from "@tanstack/react-query";
 
 import StockAutocomplete from "../../../components/StockAutocomplete";
 import { useDashboard } from "../../dashboard/hooks/useDashboard";
 import { useStockAnalysis } from "../hooks/useStockAnalysis";
 import type { CitedPoint } from "../types/analysis";
+
+// ============================================================================
+// Formatting & Highlighting Helpers (0 LLM Cost)
+// ============================================================================
 
 function formatNumber(val?: number | null, prefix = "", suffix = ""): string {
     if (val === null || val === undefined || Number.isNaN(val)) return "—";
@@ -32,6 +40,103 @@ function formatMarketCap(val?: number | null): string {
     const crores = val / 1e7;
     if (crores >= 1000) return `₹${(crores / 1000).toFixed(2)}K Cr`;
     return `₹${crores.toFixed(0)} Cr`;
+}
+
+/**
+ * Highlights key terms (currency, percentages, financial ratios, valuation stances)
+ * without altering backend responses or costing extra tokens.
+ */
+function renderHighlightedText(text: string): React.ReactNode {
+    if (!text) return text;
+
+    // Pattern matches:
+    // 1. Currency figures: ₹123, ₹ 123.45, Rs. 120
+    // 2. Percentages: 15.5%, -3.2%
+    // 3. Multipliers & Ranges: 15x, 52W High, 52-week low
+    // 4. Core metrics & valuation terms: P/E, P/B, ROE, ROCE, EPS, EBITDA, Debt/Equity
+    // 5. Stances: Undervalued, Overvalued, Fairly Valued, Richly Valued, High Alignment, Conflicting Signals
+    const pattern =
+        /(?:(?:₹|rs\.?)\s*\d+(?:,\d+)*(?:\.\d+)?(?:\s*(?:cr|crore|lakh|bn|billion))?|\b-?\d+(?:\.\d+)?%|\b\d+(?:\.\d+)?x\b|\b52(?:W|-week)\s+(?:high|low)\b|\b(?:P\/E|P\/B|ROE|ROCE|EPS|EBITDA|Debt\/Equity)\b|\b(?:Undervalued|Fairly Valued|Richly Valued|Overvalued|High Alignment|Moderate Alignment|Conflicting Signals|DIVERSIFYING|MODERATE|HIGH_CONCENTRATION)\b)/gi;
+
+    const parts: React.ReactNode[] = [];
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+
+    while ((match = pattern.exec(text)) !== null) {
+        if (match.index > lastIndex) {
+            parts.push(text.substring(lastIndex, match.index));
+        }
+        parts.push(
+            <Box
+                component="strong"
+                key={match.index}
+                sx={{
+                    fontWeight: 700,
+                    color: "text.primary",
+                }}
+            >
+                {match[0]}
+            </Box>
+        );
+        lastIndex = pattern.lastIndex;
+    }
+
+    if (lastIndex < text.length) {
+        parts.push(text.substring(lastIndex));
+    }
+
+    return parts;
+}
+
+// Tooltip dictionary for colored chips
+const CHIP_TOOLTIPS: Record<string, string> = {
+    // Valuation stances
+    "Undervalued": "Valuation Stance: Trading at favorable P/E or P/B relative to growth, margins, and historical averages.",
+    "Fairly Valued": "Valuation Stance: Current price aligns with historical multiples and sector median valuation.",
+    "Richly Valued": "Valuation Stance: Trading at elevated multiples with high growth expectations already priced in.",
+    "Insufficient Data": "Valuation Stance: Incomplete or unavailable metrics from market feeds to establish valuation.",
+
+    // Conviction / Alignment labels
+    "High Alignment": "Signal Agreement (70–100): Fundamentals, catalysts, and risk critic reach consistent directional consensus.",
+    "Moderate Alignment": "Signal Agreement (40–69): General directional tilt with notable countervailing concerns or risks.",
+    "Conflicting Signals": "Signal Agreement (0–39): Strong divergent signals between valuation, catalysts, and risk factors.",
+
+    // Portfolio Concentration labels
+    "DIVERSIFYING": "Portfolio Exposure (<10%): Low sector concentration, offering positive portfolio diversification benefit.",
+    "MODERATE": "Portfolio Exposure (10%–30%): Balanced allocation within this sector across your overall portfolio.",
+    "HIGH_CONCENTRATION": "Portfolio Exposure (>30%): Significant portfolio capital concentrated in this single sector.",
+
+    // Cache badges
+    "Cached (<6h)": "Retrieved from Neon 6-hour cache (<50ms, 0 LLM tokens). Click 'Refresh Analysis' to rerun specialists.",
+    "Fresh Run": "Freshly synthesized by parallel LangGraph specialists and verified by the Governance Gate.",
+};
+
+function InfoChip({
+    label,
+    tooltip,
+    color,
+    variant = "filled",
+    size = "small",
+}: {
+    label: string;
+    tooltip?: string;
+    color?: "default" | "primary" | "secondary" | "error" | "info" | "success" | "warning";
+    variant?: "filled" | "outlined";
+    size?: "small" | "medium";
+}) {
+    const title = tooltip || CHIP_TOOLTIPS[label] || label;
+    return (
+        <Tooltip title={title} arrow placement="top">
+            <Chip
+                label={label}
+                color={color}
+                variant={variant}
+                size={size}
+                icon={<InfoOutlinedIcon sx={{ fontSize: "14px !important" }} />}
+                sx={{ cursor: "help" }}
+            />
+        </Tooltip>
+    );
 }
 
 function PointList({ points }: { points: CitedPoint[] }) {
@@ -46,11 +151,11 @@ function PointList({ points }: { points: CitedPoint[] }) {
                         bgcolor: "action.hover",
                     }}
                 >
-                    <Typography variant="body2" fontWeight={600}>
-                        {p.claim}
+                    <Typography variant="body2">
+                        {renderHighlightedText(p.claim)}
                     </Typography>
                     <Typography variant="caption" color="text.secondary" display="block" mt={0.5}>
-                        {p.evidence}
+                        {renderHighlightedText(p.evidence)}
                     </Typography>
                     {p.source_url && (
                         <Chip
@@ -72,11 +177,16 @@ function PointList({ points }: { points: CitedPoint[] }) {
     );
 }
 
+// ============================================================================
+// Main Page Component
+// ============================================================================
+
 export default function AnalysisPage() {
     const [searchText, setSearchText] = useState("");
     const [activeSymbol, setActiveSymbol] = useState<string | null>(null);
     const [refreshKey, setRefreshKey] = useState(0);
 
+    const queryClient = useQueryClient();
     const { data: dashboard } = useDashboard();
     const holdings = dashboard?.portfolio ?? [];
 
@@ -85,12 +195,31 @@ export default function AnalysisPage() {
         refreshKey
     );
 
-    const handleAnalyze = (symbol: string) => {
-        const cleaned = symbol.trim().toUpperCase();
+    // Only triggers analysis when explicitly requested (Analyze click or Enter press)
+    const handleAnalyze = () => {
+        const cleaned = searchText.trim().toUpperCase();
         if (!cleaned) return;
-        setSearchText(cleaned);
         setRefreshKey(0);
         setActiveSymbol(cleaned);
+    };
+
+    // Refinement 1: Quick-chip clicks only populate searchText, never auto-start
+    const handleChipClick = (symbol: string) => {
+        setSearchText(symbol);
+    };
+
+    // User can cancel/stop in-flight analysis immediately
+    const handleCancel = () => {
+        if (activeSymbol) {
+            queryClient.cancelQueries({ queryKey: ["stock-analysis", activeSymbol] });
+        }
+        setActiveSymbol(null);
+    };
+
+    const handleKeyDown = (e: React.KeyboardEvent) => {
+        if (e.key === "Enter" && searchText.trim() && !isFetching) {
+            handleAnalyze();
+        }
     };
 
     const convictionColor =
@@ -129,11 +258,10 @@ export default function AnalysisPage() {
                     </Typography>
                 </Box>
 
-                {activeSymbol && (
+                {activeSymbol && !isFetching && (
                     <Button
                         variant="outlined"
                         startIcon={<RefreshIcon />}
-                        disabled={isFetching}
                         onClick={() => setRefreshKey((k) => k + 1)}
                     >
                         Refresh Analysis
@@ -141,54 +269,87 @@ export default function AnalysisPage() {
                 )}
             </Box>
 
-            {/* Search Bar */}
+            {/* Search Bar & Actions */}
             <Paper sx={{ p: 2.5, borderRadius: 3, mb: 3 }}>
-                <Stack direction={{ xs: "column", sm: "row" }} spacing={2} alignItems="center">
+                <Stack
+                    direction={{ xs: "column", sm: "row" }}
+                    spacing={2}
+                    alignItems="center"
+                    onKeyDown={handleKeyDown}
+                >
                     <StockAutocomplete
                         label="Search NSE / BSE Stock"
-                        placeholder="e.g. TCS, Tata Steel, BHEL, IRFC..."
+                        placeholder="e.g. TCS, Tata Steel, BHEL, IRFC... (Press Enter or click Analyze)"
                         value={searchText}
                         onChange={(val) => setSearchText(val)}
+                        // Refinement 1: Autocomplete selection populates search box only, does not auto-fire
                         onSelectOption={(opt) => {
-                            if (opt) handleAnalyze(opt.symbol);
+                            if (opt) setSearchText(opt.symbol);
                         }}
                     />
-                    <Button
-                        variant="contained"
-                        size="large"
-                        disabled={!searchText.trim() || isFetching}
-                        onClick={() => handleAnalyze(searchText)}
-                        sx={{ minWidth: 140, height: 56 }}
-                    >
-                        Analyze
-                    </Button>
+                    <Stack direction="row" spacing={1.5} sx={{ minWidth: { sm: "auto" } }}>
+                        <Button
+                            variant="contained"
+                            size="large"
+                            disabled={!searchText.trim() || isFetching}
+                            onClick={handleAnalyze}
+                            sx={{ minWidth: 130, height: 56 }}
+                        >
+                            Analyze
+                        </Button>
+
+                        {/* Enhancement #2: Stop / Cancel Button */}
+                        {isFetching && (
+                            <Button
+                                variant="outlined"
+                                color="error"
+                                size="large"
+                                startIcon={<StopCircleIcon />}
+                                onClick={handleCancel}
+                                sx={{ minWidth: 120, height: 56 }}
+                            >
+                                Stop
+                            </Button>
+                        )}
+                    </Stack>
                 </Stack>
 
-                {/* Portfolio Quick-Chips */}
+                {/* Enhancement #1: Portfolio Quick-Chips (click populates search box only) */}
                 {holdings.length > 0 && (
                     <Box sx={{ mt: 2 }}>
                         <Typography variant="caption" color="text.secondary" mr={1}>
-                            Your holdings:
+                            Your holdings (click to populate):
                         </Typography>
                         <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap mt={0.5}>
-                            {holdings.map((h) => (
-                                <Chip
-                                    key={h.id}
-                                    label={h.symbol.replace(".NS", "").replace(".BO", "")}
-                                    size="small"
-                                    color={activeSymbol === h.symbol ? "primary" : "default"}
-                                    variant={activeSymbol === h.symbol ? "filled" : "outlined"}
-                                    onClick={() => handleAnalyze(h.symbol)}
-                                    clickable
-                                />
-                            ))}
+                            {holdings.map((h) => {
+                                const isSelected =
+                                    searchText.toUpperCase() === h.symbol.toUpperCase() ||
+                                    searchText.toUpperCase() ===
+                                        h.symbol.replace(".NS", "").replace(".BO", "").toUpperCase();
+                                return (
+                                    <Tooltip
+                                        key={h.id}
+                                        title={`Populate search with ${h.symbol} (${h.quantity} shares)`}
+                                        arrow
+                                    >
+                                        <Chip
+                                            label={`${h.symbol.replace(".NS", "").replace(".BO", "")} (${h.quantity})`}
+                                            size="small"
+                                            color={isSelected ? "primary" : "default"}
+                                            variant={isSelected ? "filled" : "outlined"}
+                                            onClick={() => handleChipClick(h.symbol)}
+                                            clickable
+                                        />
+                                    </Tooltip>
+                                );
+                            })}
                         </Stack>
                     </Box>
                 )}
             </Paper>
 
             {/* Empty State */}
-            {!activeSymbol && (
+            {!activeSymbol && !isFetching && (
                 <Paper sx={{ p: 5, textAlign: "center", borderRadius: 3 }}>
                     <Typography variant="h6" fontWeight={600}>
                         Select a holding above or search any NSE/BSE stock
@@ -201,7 +362,7 @@ export default function AnalysisPage() {
                 </Paper>
             )}
 
-            {/* Loading State */}
+            {/* Loading State with Stop capability */}
             {isFetching && (
                 <Paper sx={{ p: 5, textAlign: "center", borderRadius: 3 }}>
                     <CircularProgress />
@@ -211,6 +372,16 @@ export default function AnalysisPage() {
                     <Typography variant="caption" color="text.secondary" display="block" mt={0.5}>
                         Running Fundamentals, Bull Catalyst, and Bear Risk specialists in parallel
                     </Typography>
+                    <Button
+                        variant="outlined"
+                        color="error"
+                        size="small"
+                        startIcon={<StopCircleIcon />}
+                        onClick={handleCancel}
+                        sx={{ mt: 3 }}
+                    >
+                        Cancel Analysis
+                    </Button>
                 </Paper>
             )}
 
@@ -241,14 +412,13 @@ export default function AnalysisPage() {
                                 </Typography>
                                 <Stack direction="row" spacing={1} mt={1} flexWrap="wrap" useFlexGap>
                                     <Chip label={data.sector} size="small" variant="outlined" />
-                                    <Chip
+                                    {/* Enhancement #4: Hover tooltips on colored chips */}
+                                    <InfoChip
                                         label={data.verdict.conviction_label}
                                         color={convictionColor}
-                                        size="small"
                                     />
-                                    <Chip
+                                    <InfoChip
                                         label={data.cached ? "Cached (<6h)" : "Fresh Run"}
-                                        size="small"
                                         variant="outlined"
                                     />
                                 </Stack>
@@ -270,25 +440,31 @@ export default function AnalysisPage() {
                             </Box>
                         </Box>
 
+                        {/* Enhancement #5: Bolding key terms */}
                         <Typography variant="body1" mt={2.5}>
-                            {data.verdict.executive_summary}
+                            {renderHighlightedText(data.verdict.executive_summary)}
                         </Typography>
 
                         <Divider sx={{ my: 2 }} />
 
-                        <Typography variant="body2" color="text.secondary">
-                            <strong>Portfolio Fit:</strong> {data.verdict.portfolio_fit_takeaway}
-                        </Typography>
-
-                        <Stack direction="row" spacing={1} mt={1.5} flexWrap="wrap" useFlexGap>
+                        <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap alignItems="center">
+                            <Typography variant="caption" fontWeight={700} color="text.secondary">
+                                KEY TRIGGERS TO WATCH:
+                            </Typography>
                             {data.verdict.key_watch_triggers.map((t, i) => (
-                                <Chip key={i} label={`Watch: ${t}`} size="small" />
+                                <Chip
+                                    key={i}
+                                    label={t}
+                                    size="small"
+                                    variant="outlined"
+                                />
                             ))}
                         </Stack>
                     </Paper>
 
-                    {/* Market & Portfolio Fit Snapshot */}
+                    {/* Market & Portfolio Exposure Grid */}
                     <Grid container spacing={3}>
+                        {/* Market Snapshot */}
                         <Grid size={{ xs: 12, md: 7 }}>
                             <Paper sx={{ p: 2.5, borderRadius: 3, height: "100%" }}>
                                 <Typography variant="subtitle1" fontWeight={700} mb={1.5}>
@@ -338,6 +514,7 @@ export default function AnalysisPage() {
                             </Paper>
                         </Grid>
 
+                        {/* Enhancement #6: Portfolio Exposure (Cleanly unifies metrics + Judge's diversification takeaway) */}
                         <Grid size={{ xs: 12, md: 5 }}>
                             <Paper sx={{ p: 2.5, borderRadius: 3, height: "100%" }}>
                                 <Box
@@ -351,17 +528,19 @@ export default function AnalysisPage() {
                                     <Typography variant="subtitle1" fontWeight={700}>
                                         Portfolio Exposure
                                     </Typography>
-                                    <Chip
+                                    {/* Enhancement #4: Tooltip on concentration chip */}
+                                    <InfoChip
                                         label={data.portfolio_fit.concentration_label}
                                         color={concentrationColor}
-                                        size="small"
                                     />
                                 </Box>
                                 <Grid container spacing={2}>
                                     <Grid size={{ xs: 6 }}>
-                                        <Typography variant="caption" color="text.secondary">Held Qty</Typography>
+                                        <Typography variant="caption" color="text.secondary">Held Quantity</Typography>
                                         <Typography fontWeight={700}>
-                                            {data.portfolio_fit.held_quantity}
+                                            {data.portfolio_fit.held_quantity > 0
+                                                ? `${data.portfolio_fit.held_quantity} shares`
+                                                : "Not in portfolio"}
                                         </Typography>
                                     </Grid>
                                     <Grid size={{ xs: 6 }}>
@@ -377,12 +556,23 @@ export default function AnalysisPage() {
                                         </Typography>
                                     </Grid>
                                     <Grid size={{ xs: 6 }}>
-                                        <Typography variant="caption" color="text.secondary">Held Value</Typography>
+                                        <Typography variant="caption" color="text.secondary">Current Position Value</Typography>
                                         <Typography fontWeight={700}>
                                             {formatNumber(data.portfolio_fit.held_value, "₹")}
                                         </Typography>
                                     </Grid>
                                 </Grid>
+
+                                {/* Enhancement #6: Diversification Takeaway integrated cleanly into exposure box */}
+                                <Divider sx={{ my: 2 }} />
+                                <Box sx={{ bgcolor: "action.hover", p: 1.5, borderRadius: 2 }}>
+                                    <Typography variant="caption" fontWeight={700} color="primary.main" display="block">
+                                        DIVERSIFICATION TAKEAWAY
+                                    </Typography>
+                                    <Typography variant="body2" mt={0.5}>
+                                        {renderHighlightedText(data.verdict.portfolio_fit_takeaway)}
+                                    </Typography>
+                                </Box>
                             </Paper>
                         </Grid>
                     </Grid>
@@ -402,14 +592,14 @@ export default function AnalysisPage() {
                                     <Typography variant="h6" fontWeight={700}>
                                         Fundamentals
                                     </Typography>
-                                    <Chip
+                                    {/* Enhancement #4: Tooltip on Valuation Stance */}
+                                    <InfoChip
                                         label={data.fundamentals.valuation_stance}
-                                        size="small"
                                         color="info"
                                     />
                                 </Box>
                                 <Typography variant="body2" color="text.secondary" mb={2}>
-                                    {data.fundamentals.financial_health_summary}
+                                    {renderHighlightedText(data.fundamentals.financial_health_summary)}
                                 </Typography>
                                 <PointList points={data.fundamentals.key_observations} />
                             </Paper>
@@ -429,7 +619,7 @@ export default function AnalysisPage() {
                                     Bull Catalysts
                                 </Typography>
                                 <Typography variant="body2" color="text.secondary" mb={2}>
-                                    {data.bull_case.headline_thesis}
+                                    {renderHighlightedText(data.bull_case.headline_thesis)}
                                 </Typography>
                                 <PointList points={data.bull_case.points} />
                             </Paper>
@@ -449,7 +639,7 @@ export default function AnalysisPage() {
                                     Bear Risks
                                 </Typography>
                                 <Typography variant="body2" color="text.secondary" mb={2}>
-                                    {data.bear_case.headline_thesis}
+                                    {renderHighlightedText(data.bear_case.headline_thesis)}
                                 </Typography>
                                 <PointList points={data.bear_case.points} />
                             </Paper>

@@ -7,11 +7,15 @@ const api = axios.create({
 
 export async function getStockAnalysis(
     symbol: string,
-    refresh = false
+    refresh = false,
+    signal?: AbortSignal
 ): Promise<AnalysisResponse> {
     const response = await api.get<AnalysisResponse>(
         `/analysis/${encodeURIComponent(symbol)}`,
-        { params: { refresh } }
+        {
+            params: { refresh },
+            signal,
+        }
     );
     return response.data;
 }
